@@ -1,0 +1,109 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Automated IAM least-privilege auditor. Daily EventBridge-scheduled
+  Lambda scans managed and inline IAM policies for overly permissive
+  statements and publishes findings to SNS.
+
+Parameters:
+  AlertEmail:
+    Type: String
+    Description: Email address to receive audit findings
+  ScheduleExpression:
+    Type: String
+    Default: rate(1 day)
+
+Resources:
+  AuditFindingsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: iam-audit-findings
+
+  AuditFindingsSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref AuditFindingsTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  AuditorLambdaCode:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    Properties:
+      BucketName: !Sub iam-auditor-artifacts-${AWS::AccountId}
+
+  AuditorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: iam-auditor-lambda-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: read-only-iam-audit
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - iam:ListPolicies
+                  - iam:GetPolicy
+                  - iam:GetPolicyVersion
+                  - iam:ListRoles
+                  - iam:ListRolePolicies
+                  - iam:GetRolePolicy
+                Resource: '*'
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref AuditFindingsTopic
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: '*'
+
+  AuditorFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: iam-least-privilege-auditor
+      Runtime: python3.12
+      Handler: iam_auditor.handler
+      Role: !GetAtt AuditorRole.Arn
+      Timeout: 60
+      MemorySize: 256
+      Environment:
+        Variables:
+          SNS_TOPIC_ARN: !Ref AuditFindingsTopic
+      Code:
+        S3Bucket: !Ref AuditorLambdaCode
+        S3Key: iam_auditor.zip
+      # Note: upload lambda/iam_auditor.py zipped as iam_auditor.zip to the
+      # bucket above before deploying this stack (see README "Deploy" steps).
+
+  DailySchedule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: iam-auditor-daily
+      ScheduleExpression: !Ref ScheduleExpression
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt AuditorFunction.Arn
+          Id: iam-auditor-target
+
+  SchedulePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref AuditorFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt DailySchedule.Arn
+
+Outputs:
+  FunctionName:
+    Value: !Ref AuditorFunction
+  TopicArn:
+    Value: !Ref AuditFindingsTopic

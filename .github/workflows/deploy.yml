@@ -1,0 +1,50 @@
+name: Package and Deploy IAM Auditor
+
+on:
+  push:
+    branches: [main]
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install cfn-lint
+        run: pip install cfn-lint
+
+      - name: Lint template
+        run: cfn-lint cloudformation/template.yaml
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: us-east-1
+
+      - name: Deploy stack (creates S3 bucket + IAM role + SNS + EventBridge rule)
+        run: |
+          aws cloudformation deploy \
+            --stack-name iam-auditor \
+            --template-file cloudformation/template.yaml \
+            --parameter-overrides AlertEmail=${{ secrets.ALERT_EMAIL }} \
+            --capabilities CAPABILITY_NAMED_IAM
+
+      - name: Package Lambda code
+        run: |
+          cd lambda
+          zip iam_auditor.zip iam_auditor.py
+          cd ..
+
+      - name: Upload code to S3
+        run: |
+          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+          aws s3 cp lambda/iam_auditor.zip s3://iam-auditor-artifacts-$ACCOUNT_ID/iam_auditor.zip
+
+      - name: Update Lambda function code
+        run: |
+          aws lambda update-function-code \
+            --function-name iam-least-privilege-auditor \
+            --s3-bucket iam-auditor-artifacts-$(aws sts get-caller-identity --query Account --output text) \
+            --s3-key iam_auditor.zip
